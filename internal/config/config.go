@@ -24,6 +24,7 @@ type Config struct {
 	Defaults Defaults            `yaml:"defaults"`
 	Accounts map[string]*Account `yaml:"accounts"`
 	Index    IndexConfig         `yaml:"index"`
+	LLM      *LLMConfig          `yaml:"llm"`
 
 	// MissingEnv lists ${VAR} references in the config that were not set in the
 	// environment. Unset secrets are not a parse error (so secret-free commands
@@ -37,6 +38,13 @@ type Defaults struct {
 	Account   string `yaml:"account"`
 	Template  string `yaml:"template"`
 	Signature string `yaml:"signature"`
+}
+
+// LLMConfig points at an Ollama server that drafts replies. Mail text is sent to URL, so it should be a local or self-hosted server.
+type LLMConfig struct {
+	URL        string `yaml:"url"`         // default http://localhost:11434
+	Model      string `yaml:"model"`       // e.g. qwen3:8b
+	VoiceGuide string `yaml:"voice_guide"` // path to the voice guide markdown; default ~/.claude/mapa-voice/voice-guide.md
 }
 
 // IndexConfig configures the local search index (`mailotron index`).
@@ -184,6 +192,9 @@ func (c *Config) Validate() error {
 	}
 	if e := c.Index.Embedding; e != nil && e.Model == "" {
 		return fmt.Errorf("index.embedding.model is required")
+	}
+	if l := c.LLM; l != nil && l.Model == "" {
+		return fmt.Errorf("llm.model is required")
 	}
 	if d := c.Defaults.Account; d != "" {
 		if _, ok := c.Accounts[d]; !ok {

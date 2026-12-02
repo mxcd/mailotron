@@ -150,8 +150,23 @@ so it is safe to re-run.
 just test          # unit tests (race)
 just e2e           # end-to-end tests (Docker: GreenMail + Mailpit)
 just build         # ./bin/mailotron
+just ui-build      # build the web UI (requires bun)
+just build-ui      # build the binary with the UI embedded
+just serve         # build + run the web UI on http://127.0.0.1:8471
 just snapshot      # local cross-platform GoReleaser build
 ```
+
+## Web UI
+
+`mailotron serve` serves a local single-page UI (no auth, 127.0.0.1 only):
+the latest messages plus a reply composer. The composer drafts replies in
+MaPa's email tone via a local Ollama server (`llm` block in config.yml:
+`url`, `model`, `voice_guide`). Drafts are stored in the account's drafts
+folder exactly like `mailotron draft`; nothing is ever sent.
+
+The frontend lives in `ui/` (Vue 3 + Quasar + Vite + Bun) and is embedded in
+the binary at build time. In development, run `bun run dev` in `ui/` (proxies
+`/api` to the Go server on :8471) and `mailotron serve` separately.
 
 CI runs `vet`, unit tests, and the e2e suite on every push/PR. Pushing a `v*`
 tag builds and publishes cross-platform binaries via GoReleaser.

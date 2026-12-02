@@ -48,3 +48,10 @@ accounts:
 #     model: qwen3-embedding:0.6b
 #     # dimensions: 512      # optional MRL truncation
 #   exclude_folders: ["Deleted Messages", "Trash", "Junk", "Spam"]  # never indexed
+
+# Local LLM for the web UI's reply composer (`mailotron serve`). Mail text is
+# sent to the URL, so use a local or self-hosted Ollama.
+# llm:
+#   url: http://localhost:11434
+#   model: qwen3:8b
+#   # voice_guide: /path/to/voice-guide.md  # default ~/.claude/mapa-voice/voice-guide.md

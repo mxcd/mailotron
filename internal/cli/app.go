@@ -42,6 +42,7 @@ func New(version string, out, errw io.Writer) *cli.Command {
 			backupCommand(),
 			restoreCommand(),
 			indexCommand(),
+			serveCommand(),
 		},
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			fmt.Fprintln(cmd.Root().Writer, rootHint)

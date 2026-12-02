@@ -32,3 +32,15 @@ snapshot:
 # Print the baked-in agent guide
 guide:
     go run ./cmd/mailotron guide
+
+# Build the web UI (requires bun)
+ui-build:
+    cd ui && bun install && bun run build
+
+# Build the binary with embedded UI
+build-ui: ui-build
+    go build -o bin/mailotron ./cmd/mailotron
+
+# Run the web UI (latest messages + AI reply drafting)
+serve: build-ui
+    ./bin/mailotron serve

@@ -12,15 +12,21 @@ import (
 	"time"
 
 	"github.com/mxcd/mailotron/internal/config"
+	"github.com/mxcd/mailotron/internal/imapclient"
 	_ "modernc.org/sqlite" // pure-Go SQLite with FTS5, keeps CGO_ENABLED=0
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
+// The folders row carries the server's folder status as of the last complete
+// sync of that folder (uid_next, messages, highest_modseq; 0 = none yet).
 const schema = `
 CREATE TABLE folders (
-	name         TEXT PRIMARY KEY,
-	uid_validity INTEGER NOT NULL
+	name           TEXT PRIMARY KEY,
+	uid_validity   INTEGER NOT NULL,
+	uid_next       INTEGER NOT NULL DEFAULT 0,
+	messages       INTEGER NOT NULL DEFAULT 0,
+	highest_modseq INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE messages (
 	id         INTEGER PRIMARY KEY,
@@ -66,6 +72,12 @@ CREATE TABLE embeddings (
 CREATE TRIGGER messages_ad_embedding AFTER DELETE ON messages BEGIN
 	DELETE FROM embeddings WHERE msg_id = old.id;
 END;
+`
+
+const migrateV1toV2 = `
+ALTER TABLE folders ADD COLUMN uid_next INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE folders ADD COLUMN messages INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE folders ADD COLUMN highest_modseq INTEGER NOT NULL DEFAULT 0;
 `
 
 // Index is an open index database for one account.
@@ -135,35 +147,44 @@ func (x *Index) migrate() error {
 			return fmt.Errorf("create index schema: %w", err)
 		}
 		return nil
+	case 1:
+		if _, err := x.db.Exec(migrateV1toV2 + fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
+			return fmt.Errorf("upgrade index schema to %d: %w", schemaVersion, err)
+		}
+		return nil
 	default:
 		return fmt.Errorf("index schema version %d is newer than this mailotron (%d); delete the index to rebuild it", v, schemaVersion)
 	}
 }
 
-// FolderState returns the UIDVALIDITY a folder was indexed with and the UIDs
-// it holds. found is false for a folder that was never indexed.
-func (x *Index) FolderState(folder string) (uidValidity uint32, uids map[uint32]bool, found bool, err error) {
-	err = x.db.QueryRow(`SELECT uid_validity FROM folders WHERE name = ?`, folder).Scan(&uidValidity)
+// FolderStatus returns the server status recorded at the folder's last
+// complete sync (only UIDValidity is set while a sync of it is unfinished).
+// found is false for a folder that was never indexed.
+func (x *Index) FolderStatus(folder string) (status imapclient.FolderStatus, found bool, err error) {
+	err = x.db.QueryRow(`SELECT uid_validity, uid_next, messages, highest_modseq FROM folders WHERE name = ?`, folder).
+		Scan(&status.UIDValidity, &status.UIDNext, &status.Messages, &status.HighestModSeq)
 	if err == sql.ErrNoRows {
-		return 0, map[uint32]bool{}, false, nil
+		return imapclient.FolderStatus{}, false, nil
 	}
-	if err != nil {
-		return 0, nil, false, err
-	}
+	return status, err == nil, err
+}
+
+// FolderUIDs returns the UIDs indexed for a folder.
+func (x *Index) FolderUIDs(folder string) (map[uint32]bool, error) {
 	rows, err := x.db.Query(`SELECT uid FROM messages WHERE folder = ?`, folder)
 	if err != nil {
-		return 0, nil, false, err
+		return nil, err
 	}
 	defer rows.Close()
-	uids = map[uint32]bool{}
+	uids := map[uint32]bool{}
 	for rows.Next() {
 		var u uint32
 		if err := rows.Scan(&u); err != nil {
-			return 0, nil, false, err
+			return nil, err
 		}
 		uids[u] = true
 	}
-	return uidValidity, uids, true, rows.Err()
+	return uids, rows.Err()
 }
 
 // ResetFolder drops a folder's messages and records its (new) UIDVALIDITY.
@@ -173,9 +194,20 @@ func (x *Index) ResetFolder(folder string, uidValidity uint32) error {
 			return err
 		}
 		_, err := tx.Exec(`INSERT INTO folders (name, uid_validity) VALUES (?, ?)
-			ON CONFLICT (name) DO UPDATE SET uid_validity = excluded.uid_validity`, folder, uidValidity)
+			ON CONFLICT (name) DO UPDATE SET uid_validity = excluded.uid_validity,
+				uid_next = 0, messages = 0, highest_modseq = 0`, folder, uidValidity)
 		return err
 	})
+}
+
+// FinishFolderSync records the server status a folder was completely synced
+// against. A sync interrupted before this call keeps the older status, which
+// no longer matches the server (HIGHESTMODSEQ only grows), so the next run
+// resumes the folder instead of skipping it.
+func (x *Index) FinishFolderSync(folder string, status imapclient.FolderStatus) error {
+	_, err := x.db.Exec(`UPDATE folders SET uid_next = ?, messages = ?, highest_modseq = ? WHERE name = ?`,
+		status.UIDNext, status.Messages, status.HighestModSeq, folder)
+	return err
 }
 
 // Put inserts or replaces one message. Each call commits on its own, so an

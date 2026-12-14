@@ -21,34 +21,67 @@ type MessageMeta struct {
 	Size         int64
 }
 
-// SelectInfo opens a folder read-only and returns its UIDVALIDITY plus all
-// contained UIDs (sorted ascending).
-func (c *Client) SelectInfo(folder string) (uidValidity uint32, uids []uint32, err error) {
-	sel, err := c.c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
-	if err != nil {
-		return 0, nil, fmt.Errorf("select %q: %w", folder, err)
-	}
-	uidValidity = sel.UIDValidity
-	if sel.NumMessages == 0 {
-		return uidValidity, nil, nil
-	}
-	var ss imap.SeqSet
-	ss.AddRange(1, sel.NumMessages)
-	bufs, err := c.c.Fetch(ss, &imap.FetchOptions{UID: true}).Collect()
-	if err != nil {
-		return 0, nil, fmt.Errorf("enumerate uids in %q: %w", folder, err)
-	}
-	uids = make([]uint32, 0, len(bufs))
-	for _, b := range bufs {
-		uids = append(uids, uint32(b.UID))
-	}
-	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
-	return uidValidity, uids, nil
+// FolderStatus is what SELECT reports about a folder.
+type FolderStatus struct {
+	UIDValidity   uint32
+	UIDNext       uint32
+	Messages      uint32
+	HighestModSeq uint64 // 0 when the server does not offer CONDSTORE
 }
 
-// FetchMeta returns envelope-level metadata for the given UIDs. The caller must
-// have selected the folder context via a prior SelectInfo on the same folder;
-// FetchMeta re-selects defensively.
+// Unchanged reports whether nothing in the folder changed since prev was
+// taken: no message added, removed or re-flagged. Only a server with CONDSTORE
+// (RFC 7162) can vouch for that, because a flag change leaves every other
+// SELECT value as it was; without a mod-sequence the answer is always false.
+func (s FolderStatus) Unchanged(prev FolderStatus) bool {
+	return s.HighestModSeq != 0 && s == prev
+}
+
+// UIDFlags is one message's UID with its flags.
+type UIDFlags struct {
+	UID   uint32
+	Flags []string
+}
+
+// Select opens a folder read-only, with CONDSTORE enabled where the server
+// offers it so that the status carries the folder's HIGHESTMODSEQ.
+func (c *Client) Select(folder string) (FolderStatus, error) {
+	opts := &imap.SelectOptions{ReadOnly: true, CondStore: c.c.Caps().Has(imap.CapCondStore)}
+	sel, err := c.c.Select(folder, opts).Wait()
+	if err != nil {
+		return FolderStatus{}, fmt.Errorf("select %q: %w", folder, err)
+	}
+	return FolderStatus{
+		UIDValidity:   sel.UIDValidity,
+		UIDNext:       uint32(sel.UIDNext),
+		Messages:      sel.NumMessages,
+		HighestModSeq: sel.HighestModSeq,
+	}, nil
+}
+
+// Flags returns UID and flags of every message in folder, sorted by UID, in a
+// single round-trip. folder must be the one the last Select opened, and
+// messages its FolderStatus.Messages.
+func (c *Client) Flags(folder string, messages uint32) ([]UIDFlags, error) {
+	if messages == 0 {
+		return nil, nil
+	}
+	var ss imap.SeqSet
+	ss.AddRange(1, messages)
+	bufs, err := c.c.Fetch(ss, &imap.FetchOptions{UID: true, Flags: true}).Collect()
+	if err != nil {
+		return nil, fmt.Errorf("list flags in %q: %w", folder, err)
+	}
+	out := make([]UIDFlags, 0, len(bufs))
+	for _, b := range bufs {
+		out = append(out, UIDFlags{UID: uint32(b.UID), Flags: flagStrings(b.Flags)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+	return out, nil
+}
+
+// FetchMeta returns envelope-level metadata for the given UIDs. It selects the
+// folder itself.
 func (c *Client) FetchMeta(folder string, uids []uint32) ([]MessageMeta, error) {
 	if len(uids) == 0 {
 		return nil, nil

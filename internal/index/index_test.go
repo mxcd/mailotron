@@ -1,10 +1,13 @@
 package index
 
 import (
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mxcd/mailotron/internal/imapclient"
 )
 
 func openTemp(t *testing.T) *Index {
@@ -78,9 +81,12 @@ func TestIncrementalMaintenance(t *testing.T) {
 	put(t, x, "INBOX", Doc{UID: 2, Subject: "beta"})
 	put(t, x, "Old", Doc{UID: 1, Subject: "gamma"})
 
-	v, uids, found, err := x.FolderState("INBOX")
-	if err != nil || !found || v != 1 || len(uids) != 2 {
-		t.Fatalf("state = %d %v %v %v", v, uids, found, err)
+	status, found, err := x.FolderStatus("INBOX")
+	if err != nil || !found || status.UIDValidity != 1 {
+		t.Fatalf("status = %+v %v %v", status, found, err)
+	}
+	if uids, err := x.FolderUIDs("INBOX"); err != nil || len(uids) != 2 {
+		t.Fatalf("uids = %v %v", uids, err)
 	}
 
 	if err := x.SetFlags("INBOX", map[uint32][]string{2: {`\Flagged`}}); err != nil {
@@ -105,16 +111,56 @@ func TestIncrementalMaintenance(t *testing.T) {
 		t.Error("pruned folder still searchable")
 	}
 
+	synced := imapclient.FolderStatus{UIDValidity: 1, UIDNext: 3, Messages: 1, HighestModSeq: 42}
+	if err := x.FinishFolderSync("INBOX", synced); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := x.FolderStatus("INBOX"); got != synced {
+		t.Errorf("recorded status = %+v, want %+v", got, synced)
+	}
+
 	if err := x.ResetFolder("INBOX", 2); err != nil {
 		t.Fatal(err)
 	}
-	if v, uids, _, _ := x.FolderState("INBOX"); v != 2 || len(uids) != 0 {
-		t.Errorf("reset kept messages or old validity: %d %v", v, uids)
+	if got, _, _ := x.FolderStatus("INBOX"); got != (imapclient.FolderStatus{UIDValidity: 2}) {
+		t.Errorf("reset kept the old status: %+v", got)
+	}
+	if uids, _ := x.FolderUIDs("INBOX"); len(uids) != 0 {
+		t.Errorf("reset kept messages: %v", uids)
 	}
 
 	st, err := x.Status("")
 	if err != nil || st.Folders != 1 || st.Messages != 0 {
 		t.Errorf("status = %+v, %v", st, err)
+	}
+}
+
+func TestMigrateV1KeepsMessages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := strings.Replace(schema, `	uid_validity   INTEGER NOT NULL,
+	uid_next       INTEGER NOT NULL DEFAULT 0,
+	messages       INTEGER NOT NULL DEFAULT 0,
+	highest_modseq INTEGER NOT NULL DEFAULT 0`, `	uid_validity   INTEGER NOT NULL`, 1)
+	if v1 == schema {
+		t.Fatal("test does not reproduce the v1 folders table")
+	}
+	if _, err := db.Exec(v1 + `PRAGMA user_version = 1;
+		INSERT INTO folders (name, uid_validity) VALUES ('INBOX', 7);`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	x, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+	if got, found, err := x.FolderStatus("INBOX"); err != nil || !found || got != (imapclient.FolderStatus{UIDValidity: 7}) {
+		t.Fatalf("after upgrade: %+v %v %v", got, found, err)
 	}
 }
 

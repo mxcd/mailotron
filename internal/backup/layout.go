@@ -43,7 +43,16 @@ type FolderIndex struct {
 	Name        string       `json:"name"`
 	UIDValidity uint32       `json:"uidValidity"`
 	Attributes  []string     `json:"attributes,omitempty"`
+	Server      *ServerState `json:"server,omitempty"`
 	Messages    []IndexEntry `json:"messages"`
+}
+
+// ServerState is the folder's status on the server when the backup of it was
+// taken. With a mod-sequence it lets the next run skip an unchanged folder.
+type ServerState struct {
+	UIDNext       uint32 `json:"uidNext"`
+	Messages      uint32 `json:"messages"`
+	HighestModSeq uint64 `json:"highestModSeq,omitempty"`
 }
 
 // IndexEntry is the metadata kept for one backed-up message. The raw RFC822

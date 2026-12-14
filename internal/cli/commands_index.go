@@ -105,8 +105,8 @@ func indexSync(ctx context.Context, cmd *cli.Command) error {
 	took := time.Since(start).Round(time.Millisecond)
 	return p.result(
 		map[string]any{"account": account, "stats": stats, "embedded": embedded, "took": took.String()},
-		fmt.Sprintf("%s: %d folders, +%d new, -%d removed, %d reset, %d pruned, %d embedded (%s)",
-			account, stats.Folders, stats.Added, stats.Removed, stats.FoldersReset, stats.FoldersPruned, embedded, took),
+		fmt.Sprintf("%s: %d folders (%d unchanged), +%d new, -%d removed, %d reset, %d pruned, %d embedded (%s)",
+			account, stats.Folders, stats.FoldersUnchanged, stats.Added, stats.Removed, stats.FoldersReset, stats.FoldersPruned, embedded, took),
 	)
 }
 

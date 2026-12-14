@@ -12,25 +12,27 @@ const fetchPrefix = 256 << 10
 
 // SyncStats reports what one sync run changed.
 type SyncStats struct {
-	Folders       int `json:"folders"`
-	Added         int `json:"added"`
-	Removed       int `json:"removed"`
-	FoldersReset  int `json:"foldersReset"`
-	FoldersPruned int `json:"foldersPruned"`
+	Folders          int `json:"folders"`
+	FoldersUnchanged int `json:"foldersUnchanged"` // skipped: CONDSTORE says nothing changed
+	Added            int `json:"added"`
+	Removed          int `json:"removed"`
+	FoldersReset     int `json:"foldersReset"`
+	FoldersPruned    int `json:"foldersPruned"`
 }
 
-// Sync brings the index in line with the mailbox, incrementally: per folder it
-// compares the server's UIDs with the indexed ones, fetches and parses only new
-// messages, drops vanished ones and refreshes flags. A changed UIDVALIDITY
-// re-indexes that folder. Folders matching exclude are skipped and, like
-// folders deleted on the server, dropped from the index. progress (optional) is
-// called after each new message.
+// Sync brings the index in line with the mailbox, incrementally: a folder whose
+// CONDSTORE status equals the one of its last complete sync is skipped; any
+// other folder has its UIDs and flags listed in one round-trip, new messages
+// fetched and parsed, vanished ones dropped and flags refreshed. A changed
+// UIDVALIDITY re-indexes that folder. Folders matching exclude are skipped and,
+// like folders deleted on the server, dropped from the index. progress
+// (optional) is called after each new message.
 //
-// ponytail: every run enumerates all UIDs and flags of every folder (cheap
-// metadata, but O(mailbox)); switch to CONDSTORE/QRESYNC MODSEQ deltas if runs
-// on very large mailboxes get slow. Only the first fetchPrefix bytes of a new
-// message are read; a text part placed after a huge attachment is missed
-// (rare), fetch the text sections via BODYSTRUCTURE if that ever matters.
+// Gmail keeps one HIGHESTMODSEQ for the whole account, so any change anywhere
+// makes every folder look changed; those runs fall back to the flag listing.
+// Only the first fetchPrefix bytes of a new message are read; a text part
+// placed after a huge attachment is missed (rare), fetch the text sections via
+// BODYSTRUCTURE if that ever matters.
 func Sync(c *imapclient.Client, x *Index, exclude []string, progress func(folder string, uid uint32)) (*SyncStats, error) {
 	folders, err := c.ListFolders()
 	if err != nil {
@@ -54,30 +56,43 @@ func Sync(c *imapclient.Client, x *Index, exclude []string, progress func(folder
 }
 
 func syncFolder(c *imapclient.Client, x *Index, folder string, st *SyncStats, progress func(string, uint32)) error {
-	uidValidity, uids, err := c.SelectInfo(folder)
+	status, err := c.Select(folder)
 	if err != nil {
 		return err
 	}
-	prevValidity, indexed, found, err := x.FolderState(folder)
+	prev, found, err := x.FolderStatus(folder)
 	if err != nil {
 		return err
 	}
-	if !found || prevValidity != uidValidity {
+	if found && status.Unchanged(prev) {
+		st.FoldersUnchanged++
+		return nil
+	}
+	indexed := map[uint32]bool{}
+	if !found || prev.UIDValidity != status.UIDValidity {
 		if found {
 			st.FoldersReset++
 		}
-		if err := x.ResetFolder(folder, uidValidity); err != nil {
+		if err := x.ResetFolder(folder, status.UIDValidity); err != nil {
 			return err
 		}
-		indexed = map[uint32]bool{}
+	} else if indexed, err = x.FolderUIDs(folder); err != nil {
+		return err
 	}
 
-	onServer := make(map[uint32]bool, len(uids))
+	listed, err := c.Flags(folder, status.Messages)
+	if err != nil {
+		return err
+	}
+	onServer := make(map[uint32]bool, len(listed))
+	flags := map[uint32][]string{}
 	var missing []uint32
-	for _, u := range uids {
-		onServer[u] = true
-		if !indexed[u] {
-			missing = append(missing, u)
+	for _, m := range listed {
+		onServer[m.UID] = true
+		if indexed[m.UID] {
+			flags[m.UID] = m.Flags
+		} else {
+			missing = append(missing, m.UID)
 		}
 	}
 	var gone []uint32
@@ -92,20 +107,19 @@ func syncFolder(c *imapclient.Client, x *Index, folder string, st *SyncStats, pr
 	}
 	st.Removed += len(gone)
 
-	metas, err := c.FetchMeta(folder, uids)
+	if err := x.SetFlags(folder, flags); err != nil {
+		return err
+	}
+
+	// Envelope metadata only for the new messages: on a large folder it is the
+	// expensive part of a run in which little changed.
+	metas, err := c.FetchMeta(folder, missing)
 	if err != nil {
 		return err
 	}
 	byUID := make(map[uint32]imapclient.MessageMeta, len(metas))
-	flags := map[uint32][]string{}
 	for _, m := range metas {
 		byUID[m.UID] = m
-		if indexed[m.UID] {
-			flags[m.UID] = m.Flags
-		}
-	}
-	if err := x.SetFlags(folder, flags); err != nil {
-		return err
 	}
 
 	// Small messages are fetched whole; only large ones (attachments) are cut to
@@ -144,7 +158,10 @@ func syncFolder(c *imapclient.Client, x *Index, folder string, st *SyncStats, pr
 	if err := c.FetchRaw(folder, small, add); err != nil {
 		return err
 	}
-	return c.FetchPrefix(folder, large, fetchPrefix, add)
+	if err := c.FetchPrefix(folder, large, fetchPrefix, add); err != nil {
+		return err
+	}
+	return x.FinishFolderSync(folder, status)
 }
 
 func hasAttr(attrs []string, want string) bool {

@@ -116,7 +116,7 @@ func Run(c *imapclient.Client, acc *config.Account, opts Options) (*Result, erro
 }
 
 func backupFolder(c *imapclient.Client, opts Options, mb imapclient.Mailbox) (FolderIndex, int, int, error) {
-	uidValidity, uids, err := c.SelectInfo(mb.Name)
+	status, err := c.Select(mb.Name)
 	if err != nil {
 		return FolderIndex{}, 0, 0, err
 	}
@@ -126,14 +126,37 @@ func backupFolder(c *imapclient.Client, opts Options, mb imapclient.Mailbox) (Fo
 	}
 
 	prev, _ := readFolderIndex(filepath.Join(dir, indexFile))
-	reset := prev == nil || prev.UIDValidity != uidValidity
+	if unchanged(prev, status, opts.Mirror) {
+		return *prev, 0, 0, nil
+	}
+	reset := prev == nil || prev.UIDValidity != status.UIDValidity
 	if reset {
 		if err := removeMessageFiles(dir); err != nil {
 			return FolderIndex{}, 0, 0, err
 		}
 	}
+	known := map[uint32]IndexEntry{}
+	if !reset {
+		for _, e := range prev.Messages {
+			known[e.UID] = e
+		}
+	}
 
-	metas, err := c.FetchMeta(mb.Name, uids)
+	listed, err := c.Flags(mb.Name, status.Messages)
+	if err != nil {
+		return FolderIndex{}, 0, 0, err
+	}
+	uids := make([]uint32, 0, len(listed))
+	var unknown []uint32
+	for _, m := range listed {
+		uids = append(uids, m.UID)
+		if _, ok := known[m.UID]; !ok {
+			unknown = append(unknown, m.UID)
+		}
+	}
+	// Envelope metadata only for messages the backup does not know yet; the
+	// others keep their entry and get the current flags.
+	metas, err := c.FetchMeta(mb.Name, unknown)
 	if err != nil {
 		return FolderIndex{}, 0, 0, err
 	}
@@ -157,6 +180,12 @@ func backupFolder(c *imapclient.Client, opts Options, mb imapclient.Mailbox) (Fo
 	}
 
 	current := map[uint32]IndexEntry{}
+	for _, m := range listed {
+		if e, ok := known[m.UID]; ok {
+			e.Flags = m.Flags
+			current[m.UID] = e
+		}
+	}
 	for _, m := range metas {
 		current[m.UID] = IndexEntry{
 			UID:          m.UID,
@@ -168,7 +197,12 @@ func backupFolder(c *imapclient.Client, opts Options, mb imapclient.Mailbox) (Fo
 		}
 	}
 
-	idx := FolderIndex{Name: mb.Name, UIDValidity: uidValidity, Attributes: mb.Attributes}
+	idx := FolderIndex{
+		Name:        mb.Name,
+		UIDValidity: status.UIDValidity,
+		Attributes:  mb.Attributes,
+		Server:      &ServerState{UIDNext: status.UIDNext, Messages: status.Messages, HighestModSeq: status.HighestModSeq},
+	}
 	pruned := 0
 	if opts.Mirror || reset {
 		// Mirror: the backup holds exactly the messages currently on the server.
@@ -207,6 +241,25 @@ func backupFolder(c *imapclient.Client, opts Options, mb imapclient.Mailbox) (Fo
 		return FolderIndex{}, 0, 0, err
 	}
 	return idx, downloaded, pruned, nil
+}
+
+// unchanged reports whether the folder's backup from the last run is still
+// complete: the server vouches that nothing changed since, and in mirror mode
+// the backup holds exactly the server's messages (not ones an additive run
+// kept after they vanished).
+func unchanged(prev *FolderIndex, status imapclient.FolderStatus, mirror bool) bool {
+	if prev == nil || prev.Server == nil {
+		return false
+	}
+	if mirror && uint32(len(prev.Messages)) != status.Messages {
+		return false
+	}
+	return status.Unchanged(imapclient.FolderStatus{
+		UIDValidity:   prev.UIDValidity,
+		UIDNext:       prev.Server.UIDNext,
+		Messages:      prev.Server.Messages,
+		HighestModSeq: prev.Server.HighestModSeq,
+	})
 }
 
 func messageFile(uid uint32) string { return fmt.Sprintf("%d%s", uid, messageExt) }

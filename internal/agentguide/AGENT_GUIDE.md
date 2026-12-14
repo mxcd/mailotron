@@ -204,10 +204,13 @@ mailotron index search -a work --raw 'subject:angebot NOT entwurf'
 mailotron index status -a work
 ```
 
-- **Incremental.** Per folder the server's UIDs are compared with the indexed
-  ones: only new messages are fetched (PEEK, flags untouched) and parsed,
-  vanished ones are dropped, flags refreshed; a changed UIDVALIDITY re-indexes
-  that folder. Every message commits on its own, so an interrupted sync resumes.
+- **Incremental.** On a server with CONDSTORE a folder that did not change
+  since its last complete sync is skipped (`foldersUnchanged` in the stats;
+  Gmail counts changes per account, so there any change unskips every folder).
+  Otherwise the server's UIDs and flags are compared with the indexed ones:
+  only new messages are fetched (PEEK, flags untouched) and parsed, vanished
+  ones are dropped, flags refreshed; a changed UIDVALIDITY re-indexes that
+  folder. Every message commits on its own, so an interrupted sync resumes.
 - **Embeddings (optional).** With `index.embedding` configured (an Ollama
   `url` and `model`, optional `dimensions`, `query_prefix`, `batch`), `sync`
   also embeds new messages, again incrementally; a model or dimension change
@@ -274,7 +277,10 @@ backup/
 Behavior worth knowing:
 
 - **Incremental.** Message bodies already on disk are never re-downloaded; only
-  flags/index are refreshed. Cheap to run repeatedly (e.g. before each restic run).
+  flags/index are refreshed, and envelope metadata is fetched only for messages
+  new to the backup. With CONDSTORE a folder unchanged since the last run is
+  skipped (its `index.json` records the server state under `server`). Cheap to
+  run repeatedly (e.g. before each restic run).
 - **Additive by default.** Messages deleted on the server stay in the backup.
   Pass `--mirror` to prune them so each restic snapshot is an exact point-in-time
   mirror. Pruning a vanished *folder* only happens on a full mirror (no `--folder`

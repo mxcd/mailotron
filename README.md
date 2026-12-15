@@ -15,7 +15,8 @@ command with flags, and every command speaks JSON.
   `~/.mailotron/config.yml`; pick one with `-a/--account`.
 - **Drafts, never an accidental send.** `mailotron draft` renders exactly what
   `send` would deliver and stores it in an IMAP folder with `\Draft`, ready to
-  review and send from any mail client. `--reply-uid` threads it under a parent.
+  review and send from any mail client. `--reply-uid` threads a draft or a sent
+  mail under its parent and quotes it.
 - **Full IMAP management.** List/create/rename/delete folders; list, read,
   move, copy, flag, delete and download messages and attachments; search one
   folder or all of them (`--all-folders`).

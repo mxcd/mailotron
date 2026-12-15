@@ -97,6 +97,9 @@ mailotron send -a work \
 # Body inline, plain-text body format, dry run (render but do not send):
 mailotron send --to a@b.com --subject "Ping" --body "just text" \
   --body-format text --dry-run -o json
+
+# Send a reply to UID 4213 in INBOX, threaded and with the parent quoted:
+mailotron send -a work --reply-uid 4213 --to jane@example.com --body "Thanks!"
 ```
 
 Key `render`/`send` flags: `--template`, `--signature`, `--body`, `--body-file`
@@ -105,7 +108,9 @@ Key `render`/`send` flags: `--template`, `--signature`, `--body`, `--body-file`
 `--var key=value` (repeatable), `--vars-file <json>`. `send` adds
 `--to`/`--cc`/`--bcc`/`--reply-to` (repeatable, RFC 5322 addresses),
 `--attach <path>` (repeatable), `--embed cid=path` (inline image referenced as
-`cid:<cid>` from a template/signature, repeatable), `--dry-run`.
+`cid:<cid>` from a template/signature, repeatable), `--dry-run`, and the reply
+flags `--reply-uid`, `--reply-folder`, `--no-quote`, which work exactly as for
+`draft` (below). With `--reply-uid` the account needs IMAP, also for `--dry-run`.
 
 ## Drafts (store instead of send)
 

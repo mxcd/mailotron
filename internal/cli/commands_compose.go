@@ -9,6 +9,7 @@ import (
 
 	"github.com/mxcd/mailotron/internal/config"
 	"github.com/mxcd/mailotron/internal/email"
+	"github.com/mxcd/mailotron/internal/imapclient"
 	"github.com/mxcd/mailotron/internal/render"
 	"github.com/mxcd/mailotron/internal/transport"
 	cli "github.com/urfave/cli/v3"
@@ -97,11 +98,20 @@ func addressFlags() []cli.Flag {
 	}
 }
 
+// replyFlags are shared by send and draft: the parent message being answered.
+func replyFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.UintFlag{Name: "reply-uid", Usage: "UID of the message being answered; sets In-Reply-To/References and defaults the subject to Re: <parent>"},
+		&cli.StringFlag{Name: "reply-folder", Value: "INBOX", Usage: "folder holding --reply-uid"},
+		&cli.BoolFlag{Name: "no-quote", Usage: "do not quote the --reply-uid message below the reply"},
+	}
+}
+
 func sendCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "send",
 		Usage: "render and send a message",
-		Flags: append(append(composeFlags(), addressFlags()...),
+		Flags: append(append(append(composeFlags(), addressFlags()...), replyFlags()...),
 			&cli.BoolFlag{Name: "dry-run", Usage: "render but do not send"},
 		),
 		Action: sendAction,
@@ -138,6 +148,47 @@ func buildMessage(cmd *cli.Command, acc *config.Account, in render.Input) (*emai
 	return msg, out, nil
 }
 
+// buildReply is buildMessage plus the parent named by --reply-uid: threading
+// headers, the default subject and the quote. send and draft both go through
+// it, so a sent reply equals the draft that was reviewed. c is only used with
+// --reply-uid and may be nil without it.
+func buildReply(cmd *cli.Command, c *imapclient.Client, acc *config.Account, in render.Input) (*email.Message, error) {
+	uid, folder := uint32(cmd.Uint("reply-uid")), cmd.String("reply-folder")
+	headers := map[string]string{}
+	if uid != 0 {
+		parent, err := c.Thread(folder, uid)
+		if err != nil {
+			return nil, err
+		}
+		irt, refs := parent.ReplyHeaders()
+		if irt != "" {
+			headers["In-Reply-To"], headers["References"] = irt, refs
+		}
+		if in.Subject == "" {
+			in.Subject = parent.ReplySubject()
+		}
+	}
+	if in.Subject == "" {
+		return nil, usageErr("--subject is required (or --reply-uid to derive it)")
+	}
+	msg, _, err := buildMessage(cmd, acc, in)
+	if err != nil {
+		return nil, err
+	}
+	msg.Headers = headers
+	if uid != 0 && !cmd.Bool("no-quote") {
+		parent, err := c.ShowMessage(folder, uid, true)
+		if err != nil {
+			return nil, err
+		}
+		msg.HTML, msg.Text = render.Quote(msg.HTML, msg.Text, render.Parent{
+			From: firstNonEmpty(strings.Join(parent.From, ", "), "unknown"),
+			Date: parent.When(), Text: parent.Text, HTML: parent.HTML,
+		})
+	}
+	return msg, nil
+}
+
 func sendAction(ctx context.Context, cmd *cli.Command) error {
 	p := newPrinter(cmd)
 	cfg, err := loadConfig(cmd)
@@ -155,17 +206,21 @@ func sendAction(ctx context.Context, cmd *cli.Command) error {
 	if len(cmd.StringSlice("to")) == 0 {
 		return usageErr("--to is required")
 	}
-	if in.Subject == "" {
-		return usageErr("--subject is required")
+	var c *imapclient.Client
+	if cmd.Uint("reply-uid") != 0 {
+		if c, _, err = connectIMAP(cmd, cfg); err != nil {
+			return err
+		}
+		defer c.Close()
 	}
-	msg, out, err := buildMessage(cmd, acc, in)
+	msg, err := buildReply(cmd, c, acc, in)
 	if err != nil {
 		return err
 	}
 
 	if cmd.Bool("dry-run") {
 		return p.result(
-			map[string]any{"dryRun": true, "account": acc.Name, "message": msg, "html": out.HTML, "text": out.Text},
+			map[string]any{"dryRun": true, "account": acc.Name, "message": msg, "html": msg.HTML, "text": msg.Text},
 			fmt.Sprintf("[dry-run] not sent - %d recipients, %d attachment(s)", len(msg.Recipients()), len(msg.Attachments)),
 		)
 	}
@@ -178,7 +233,7 @@ func sendAction(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	return p.result(
-		map[string]any{"sent": true, "account": acc.Name, "to": msg.To, "subject": in.Subject, "attachments": len(msg.Attachments)},
+		map[string]any{"sent": true, "account": acc.Name, "to": msg.To, "subject": msg.Subject, "attachments": len(msg.Attachments), "inReplyTo": msg.Headers["In-Reply-To"]},
 		"sent to "+strings.Join(msg.To, ", "),
 	)
 }
@@ -187,11 +242,8 @@ func draftCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "draft",
 		Usage: "render a message and store it as a draft in an IMAP folder (never sends)",
-		Flags: append(append(composeFlags(), addressFlags()...),
+		Flags: append(append(append(composeFlags(), addressFlags()...), replyFlags()...),
 			&cli.StringFlag{Name: "folder", Usage: "target folder (default: the account's imap.drafts_folder, else Drafts)"},
-			&cli.UintFlag{Name: "reply-uid", Usage: "UID of the message this draft answers; sets In-Reply-To/References and defaults the subject to Re: <parent>"},
-			&cli.StringFlag{Name: "reply-folder", Value: "INBOX", Usage: "folder holding --reply-uid"},
-			&cli.BoolFlag{Name: "no-quote", Usage: "do not quote the --reply-uid message below the reply"},
 		),
 		Action: draftAction,
 	}
@@ -213,38 +265,9 @@ func draftAction(_ context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	headers := map[string]string{}
-	replyUID := cmd.Uint("reply-uid")
-	if replyUID != 0 {
-		parent, err := c.Thread(cmd.String("reply-folder"), uint32(replyUID))
-		if err != nil {
-			return err
-		}
-		irt, refs := parent.ReplyHeaders()
-		if irt != "" {
-			headers["In-Reply-To"], headers["References"] = irt, refs
-		}
-		if in.Subject == "" {
-			in.Subject = parent.ReplySubject()
-		}
-	}
-	if in.Subject == "" {
-		return usageErr("--subject is required (or --reply-uid to derive it)")
-	}
-	msg, _, err := buildMessage(cmd, acc, in)
+	msg, err := buildReply(cmd, c, acc, in)
 	if err != nil {
 		return err
-	}
-	msg.Headers = headers
-	if replyUID != 0 && !cmd.Bool("no-quote") {
-		parent, err := c.ShowMessage(cmd.String("reply-folder"), uint32(replyUID), true)
-		if err != nil {
-			return err
-		}
-		msg.HTML, msg.Text = render.Quote(msg.HTML, msg.Text, render.Parent{
-			From: firstNonEmpty(strings.Join(parent.From, ", "), "unknown"),
-			Date: parent.When(), Text: parent.Text, HTML: parent.HTML,
-		})
 	}
 
 	raw, messageID, err := transport.BuildMIME(msg)
@@ -259,9 +282,9 @@ func draftAction(_ context.Context, cmd *cli.Command) error {
 	return p.result(
 		map[string]any{
 			"drafted": true, "account": acc.Name, "folder": folder, "uid": uid, "messageId": messageID,
-			"subject": in.Subject, "to": msg.To, "cc": msg.Cc, "attachments": len(msg.Attachments),
-			"inReplyTo": headers["In-Reply-To"],
+			"subject": msg.Subject, "to": msg.To, "cc": msg.Cc, "attachments": len(msg.Attachments),
+			"inReplyTo": msg.Headers["In-Reply-To"],
 		},
-		fmt.Sprintf("draft %q stored in %s", in.Subject, folder),
+		fmt.Sprintf("draft %q stored in %s", msg.Subject, folder),
 	)
 }

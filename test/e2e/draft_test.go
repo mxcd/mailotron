@@ -133,6 +133,48 @@ func TestDraftReplyThreading(t *testing.T) {
 	}
 }
 
+// A reply that is sent directly carries the same threading, subject and quote
+// as the draft of the same reply, and the dry-run shows exactly that.
+func TestSendReplyThreading(t *testing.T) {
+	parentSubject := "E2E-SendParent"
+	runCLI(t, "-a", "green", "send", "--to", imapUser, "--subject", parentSubject, "-t", "default", "--body", "parent-words")
+	parent := waitForSubject(t, "green", "INBOX", parentSubject)
+	reply := []string{"-o", "json", "-a", "green", "send", "--reply-uid", uid(parent.UID),
+		"--to", imapUser, "-t", "default", "--body", "answer-words"}
+
+	var dry struct {
+		Text    string `json:"text"`
+		Message struct {
+			Subject string            `json:"subject"`
+			Headers map[string]string `json:"headers"`
+		} `json:"message"`
+	}
+	runJSON(t, &dry, append(slices.Clone(reply), "--dry-run")...)
+	if dry.Message.Subject != "Re: "+parentSubject || dry.Message.Headers["In-Reply-To"] != "<"+parent.MessageID+">" {
+		t.Errorf("dry-run = %+v", dry.Message)
+	}
+	if !strings.Contains(dry.Text, "answer-words") || !strings.Contains(dry.Text, "> parent-words") {
+		t.Errorf("dry-run text lacks the reply or the quote:\n%s", dry.Text)
+	}
+
+	runCLI(t, reply...)
+	got := waitForSubject(t, "green", "INBOX", "Re: "+parentSubject)
+	h := rawMessage(t, "INBOX", got.UID).Header
+	if h.Get("In-Reply-To") != "<"+parent.MessageID+">" || !strings.Contains(h.Get("References"), "<"+parent.MessageID+">") {
+		t.Errorf("In-Reply-To = %q, References = %q", h.Get("In-Reply-To"), h.Get("References"))
+	}
+	var detail imapclient.MessageDetail
+	runJSON(t, &detail, "-o", "json", "-a", "green", "message", "show", uid(got.UID))
+	if !strings.Contains(detail.Text, "> parent-words") {
+		t.Errorf("sent reply lacks the quote:\n%s", detail.Text)
+	}
+	var after imapclient.MessageDetail
+	runJSON(t, &after, "-o", "json", "-a", "green", "message", "show", uid(parent.UID), "--no-body")
+	if after.Seen {
+		t.Error("sending a reply must not mark the parent as seen")
+	}
+}
+
 func TestSearchAllFolders(t *testing.T) {
 	subject := "E2E-AllFolders-Needle"
 	runCLI(t, "-a", "green", "send", "--to", imapUser, "--subject", subject, "-t", "default", "--body", "needle")
